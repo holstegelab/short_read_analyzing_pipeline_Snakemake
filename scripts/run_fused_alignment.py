@@ -132,7 +132,10 @@ def source_rescue_policy(stats_path: str) -> dict[str, bool]:
 
 
 def merge_source_command(args, bam_merge: str, policy: dict[str, bool]) -> str:
-    if policy["source_pair_rescue"]:
+    # The source FASTQ must be de-duplicated whenever the prepared reads were, also
+    # without pair rescue; otherwise duplicate source records are re-added as unmapped
+    # pairs and the BAM holds more fragments than the prepared FASTQ.
+    if policy["source_pair_rescue"] or policy["source_remove_duplicates"]:
         wrapper = Path(__file__).with_name("run_bam_merge_rescued.py")
         dedup = " --remove-duplicates" if policy["source_remove_duplicates"] else ""
         return (

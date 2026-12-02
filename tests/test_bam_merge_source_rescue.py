@@ -157,3 +157,46 @@ def test_early_merger_failure_does_not_wait_for_all_source_reads(tmp_path):
                              sys.executable, "-c", "raise SystemExit(17)"],
                             input=b"", capture_output=True, timeout=20)
     assert result.returncode == 17
+
+
+def test_dedup_without_rescue_still_deduplicates_source():
+    """remove_duplicated_reads without pair rescue must still de-duplicate the
+    source FASTQ fed to bam_merge (UK_Prion 2026-12: duplicated source records were
+    re-added as unmapped pairs, so the BAM had more fragments than expected)."""
+    args = SimpleNamespace(source_fastq1="r1.fq.gz", source_fastq2="r2.fq.gz")
+    plain = merge_source_command(args, "bam_merge",
+                                 {"source_pair_rescue": False, "source_remove_duplicates": False})
+    assert plain.startswith("bam_merge -a")
+    dedup = merge_source_command(args, "bam_merge",
+                                 {"source_pair_rescue": False, "source_remove_duplicates": True})
+    assert "run_bam_merge_rescued.py" in dedup and "--remove-duplicates" in dedup
+
+
+def test_phred64_detected_with_q2_bases_and_trimmed_read(tmp_path, merger):
+    """Phred+64 source with Q2 ('B') tails: detection must succeed on the first
+    fragment so a later adapter-trimmed read is checked/restored with the shift
+    (UK_Prion SOL* 2026-12 failed with 'Quality mismatch BAM-FASTQ')."""
+    def p64_to_33(q):
+        return "".join(chr(ord(c) - 31) for c in q)
+    seq_a = "ACGTACGTAC" * 6
+    qual_a64 = "g" * 50 + "B" * 10              # Q38 + Q2 tail, Illumina 1.5 style
+    seq_b = "TTGCATTGCA" * 6
+    qual_b64 = "f" * 40 + "B" * 20             # Q2 bases also inside the kept 45 bp
+    raw = [tmp_path / f"raw{i}.fq.gz" for i in (1, 2)]
+    for mate, path in enumerate(raw, 1):
+        with gzip.open(path, "wt") as handle:
+            handle.write(f"@a/{mate}\n{seq_a}\n+\n{qual_a64}\n")
+            handle.write(f"@b/{mate}\n{seq_b}\n+\n{qual_b64}\n")
+    sam = "@HD\tVN:1.6\tSO:queryname\n@SQ\tSN:chr1\tLN:100000\n@RG\tID:rg\tSM:sample\n"
+    for mate, flag in ((1, 77), (2, 141)):
+        sam += f"a\t{flag}\t*\t0\t0\t*\t*\t0\t0\t{seq_a}\t{p64_to_33(qual_a64)}\tRG:Z:rg\n"
+    for mate, flag in ((1, 77), (2, 141)):          # read b trimmed to 45 bp
+        sam += f"b\t{flag}\t*\t0\t0\t*\t*\t0\t0\t{seq_b[:45]}\t{p64_to_33(qual_b64[:45])}\tRG:Z:rg\n"
+    result = subprocess.run([str(merger), "-a", str(raw[0]), "-b", str(raw[1]),
+                             *merge_args(tmp_path, "p64")], input=sam.encode(),
+                            capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr.decode()
+    rows = [l.split("\t") for l in result.stdout.decode().splitlines() if not l.startswith("@")]
+    b1 = [r for r in rows if r[0] == "b"][0]
+    zq = [t for t in b1[11:] if t.startswith("ZQ:Z:")][0][5:]
+    assert zq == p64_to_33(qual_b64[45:])

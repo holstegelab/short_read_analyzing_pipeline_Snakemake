@@ -350,10 +350,13 @@ static int qual_equal_norm_seqaware(const char *a, const char *b, int len, const
 }
 
 static int qual_equal_norm_shift(const char *a, const char *b, int len, int shift){
+    /* Shift first, then normalise '#'->'!': Phred+64 'B' (Q2) shifts to '#', which
+       must compare equal to a BAM '#'/'!' (as in bam_merge.py). Normalising before the
+       shift made every read with a Q2 base fail Phred+64 detection. */
     for(int i=0;i<len;i++){
-        char ca = a[i]=='#'?'!':a[i];
+        char ca = (char)((int)(unsigned char)a[i] + shift);
+        ca = ca=='#'?'!':ca;
         char cb = b[i]=='#'?'!':b[i];
-        ca = (char)((int)(unsigned char)ca + shift);
         if(ca!=cb) return 0;
     }
     return 1;
@@ -550,9 +553,9 @@ static void flush_group(FILE *out, gzFile g1, gzFile g2,
                         }
                         if(ok64){
                             for(int i=0;i<L1;i++){
-                                char ca = fq->qual1[L1-1-i]=='#'?'!':fq->qual1[L1-1-i];
+                                char ca = (char)((int)(unsigned char)fq->qual1[L1-1-i] - 31);
+                                ca = ca=='#'?'!':ca;
                                 char cb = p1->qual[i]=='#'?'!':p1->qual[i];
-                                ca = (char)((int)(unsigned char)ca - 31);
                                 if(ca!=cb){ ok64=0; break; }
                             }
                         }
@@ -571,9 +574,9 @@ static void flush_group(FILE *out, gzFile g1, gzFile g2,
                         }
                         if(ok64){
                             for(int i=0;i<L2;i++){
-                                char ca = fq->qual2[L2-1-i]=='#'?'!':fq->qual2[L2-1-i];
+                                char ca = (char)((int)(unsigned char)fq->qual2[L2-1-i] - 31);
+                                ca = ca=='#'?'!':ca;
                                 char cb = p2->qual[i]=='#'?'!':p2->qual[i];
-                                ca = (char)((int)(unsigned char)ca - 31);
                                 if(ca!=cb){ ok64=0; break; }
                             }
                         }

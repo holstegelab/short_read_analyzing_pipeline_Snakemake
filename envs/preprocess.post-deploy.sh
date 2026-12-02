@@ -31,7 +31,7 @@ declare -A expected_sha256=(
     [setup_hts.py]=e89025be23766f07dd2f8d69aaf9af8c96eeecccf65e5e91480928a1eb836b6c
     [fastcheck.c]=d1ba52105c7980fe76946d98bb29dcdeb69f1178c023f21c7ebd9e05417c09f2
     [fastcheck_hts.c]=d758ce95e99936611caaeb75cb7aa4c45cb0d6ae60f1f74b6d358158cfd78e9e
-    [bam_merge.c]=0de7956179034eeb691c48763c53d1f96baced001dd3494e9e2ab4cdf53efbd8
+    [bam_merge.c]=55800bf7ff553f04865d57449f153e38e963340bc4f3be5eaff87a71acb4d422
     [bam_dechimer.c]=fd063b98ea535aa01f291a36aa39ce02ebd11840e3441856ef3048fbbe4ab588
     [fix_bam_rg_pairs.c]=ac7e7b9c24146a9f7a4f8177fd347be1af37670f9563d78eb5865344c63c0379
 )
