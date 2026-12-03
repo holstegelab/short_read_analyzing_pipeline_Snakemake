@@ -271,7 +271,7 @@ def error(test, message):
     if not test:
         print("")
         print('* ERROR: ' + message)
-        sys.exit(0)
+        sys.exit(1)
     return not test
 
 
