@@ -118,6 +118,22 @@ class FastcheckPairedFastqTests(unittest.TestCase):
         self.assertEqual(self.run_fastcheck(records), self.run_fastcheck(reordered))
 
 
+    def test_phred64_q2_is_shifted_before_hash_normalisation(self):
+        # Phred+64 'B' (Q2) becomes '#' after the shift and must hash as '!',
+        # like the Phred+33 BAM side (UK_Prion SOL* samples, 2026-12-04).
+        # Distinct qualities: the per-read hashes are XORed, so identical
+        # records would cancel and hide the bug.
+        records = []
+        for index in range(25):
+            high = chr(ord("J") + index)
+            records.append((f"read{index:04d}", "ACGT", "B" + high + "Bh",
+                            "TGCA", "h" + high + "BB"))
+        to33 = lambda quality: "".join(chr(ord(score) - 31) for score in quality)
+        expected = self.expected([
+            (name, s1, to33(q1), s2, to33(q2)) for name, s1, q1, s2, q2 in records])
+        self.assertEqual(self.run_fastcheck(records), expected)
+
+
 class FastcheckLoaderTests(unittest.TestCase):
     def test_local_extension_is_rebuilt_when_source_is_newer(self):
         extension_suffix = sysconfig.get_config_var("EXT_SUFFIX")

@@ -33,7 +33,9 @@ def _determine_qual_shift(minq: int, maxq: int) -> int:
 def _shift_qual(s: str, shift: int) -> str:
     if shift == 0:
         return s
-    return ''.join(chr(ord(ch) + shift) for ch in s)
+    # Normalise after the Phred+64 -> +33 shift ('B' = Q2 becomes '#' -> '!'),
+    # matching the Phred+33 BAM-side checksum.
+    return normalize_qual(''.join(chr(ord(ch) + shift) for ch in s))
 
 def main():
     ap = argparse.ArgumentParser()

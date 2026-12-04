@@ -46,8 +46,10 @@ static inline int determine_qual_shift(int minq, int maxq) {
 static inline uint64_t hash_qual_line_with_shift_seqaware(const char *q, const char *seq, ssize_t len, int shift) {
     uint64_t h = fnv1a64_init();
     for (ssize_t i = 0; i < len; ++i) {
-        unsigned char c = (unsigned char)qual_norm(q[i]);
-        c = (unsigned char)((int)c + shift);
+        /* Shift Phred+64 to Phred+33 first, then normalise '#'->'!' exactly as
+         * the Phred+33 BAM side does (+64 'B' = Q2 becomes '#'). */
+        unsigned char c = (unsigned char)((int)(unsigned char)q[i] + shift);
+        c = (unsigned char)qual_norm((char)c);
         if (seq && (seq[i] == 'N' || seq[i] == 'n')) c = (unsigned char)'!';
         h = fnv1a64_update_1(h, c);
     }
