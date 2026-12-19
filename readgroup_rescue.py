@@ -3,6 +3,13 @@
 
 Discovery runs in the read-group checkpoint.  The split step streams SAM from
 the original CRAM to ``samtools split``; it never writes a full rescued copy.
+
+Both steps see every read, so they work on 64-MiB blocks of whole SAM lines
+with C-level bytes/regex operations instead of a Python loop per read, and a
+reader thread lets samtools decode the next block while Python handles this one.
+Discovery validates every QNAME strictly (with grep, in parallel); split,
+which re-reads the same file, checks each read's instrument:run:flowcell:lane
+against the discovered groups and the per-group read counts against discovery.
 """
 
 from __future__ import annotations
@@ -14,6 +21,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
+import queue
 from collections import Counter
 from pathlib import Path
 
@@ -45,42 +54,199 @@ def readgroup_id(sample: str, group: tuple[str, str, str, str]) -> str:
     return f"{sample}_{instrument}_{run}_{flowcell}_L{lane}"
 
 
-def _samtools_lines(command: list[str]):
-    """Yield SAM lines while retaining the real samtools error on failure."""
-    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as errors:
-        process = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=errors,
-            text=True, encoding="utf-8",
-        )
-        assert process.stdout is not None
+# instrument:run:flowcell:lane at the start of each line (QNAME or SAM record).
+_LANE_PREFIX = re.compile(
+    rb"^([^:\t\n]*:[^:\t\n]*:[^:\t\n]*:[^:\t\n]*):", re.MULTILINE
+)
+_CHUNK_BYTES = 64 * 1024 * 1024
+_END = object()
+
+
+def _stream_chunks(commands: list[list[str]], chunk_bytes: int | None = None):
+    """Run a pipeline and yield blocks of whole lines (bytes, newline-ended).
+
+    A reader thread keeps the pipeline running while the caller processes a
+    block.  The real error of a failing command is raised on a non-zero exit.
+    """
+    chunk_bytes = chunk_bytes or _CHUNK_BYTES
+    errors = [tempfile.TemporaryFile(mode="w+b") for _ in commands]
+    processes = []
+    try:
+        stdin = None
+        for command, error in zip(commands, errors):
+            process = subprocess.Popen(
+                command, stdin=stdin, stdout=subprocess.PIPE, stderr=error,
+            )
+            if stdin is not None:
+                stdin.close()  # the next command owns it now (SIGPIPE works)
+            stdin = process.stdout
+            processes.append(process)
+        output = processes[-1].stdout
+        assert output is not None
+        blocks: queue.Queue = queue.Queue(maxsize=2)
+        stop = threading.Event()
+
+        def put(item) -> bool:
+            while not stop.is_set():
+                try:
+                    blocks.put(item, timeout=0.5)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        def reader() -> None:
+            try:
+                rest = b""
+                while True:
+                    block = output.read(chunk_bytes)
+                    if not block:
+                        break
+                    if rest:
+                        block = rest + block
+                    cut = block.rfind(b"\n") + 1
+                    rest = block[cut:]
+                    if cut and not put(block[:cut]):
+                        return
+                if rest:
+                    put(rest + b"\n")
+                put(_END)
+            except BaseException as error:  # handed to the consumer
+                put(error)
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
         try:
-            yield from process.stdout
+            while True:
+                item = blocks.get()
+                if item is _END:
+                    break
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
         except BaseException:
-            process.kill()
+            stop.set()
+            for process in processes:
+                process.kill()
             raise
         finally:
-            process.stdout.close()
-            status = process.wait()
-        if status:
-            errors.seek(0)
-            raise RuntimeError(
-                f"samtools exited {status}: {errors.read().strip()}"
-            )
+            stop.set()
+            thread.join()
+            output.close()
+            statuses = [process.wait() for process in processes]
+        for command, status, error in zip(commands, statuses, errors):
+            if status:
+                error.seek(0)
+                raise RuntimeError(
+                    f"{os.path.basename(command[0])} exited {status}: "
+                    f"{error.read().decode('utf-8', 'replace').strip()}"
+                )
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        for error in errors:
+            error.close()
+
+
+def _raise_bad_qname(block: bytes) -> None:
+    for line in block.split(b"\n")[:-1]:
+        qname, _, _ = line.partition(b"\t")
+        qname_group(qname.decode("utf-8", "replace"))
+    raise ValueError("Malformed SAM alignment during RG rescue")
+
+
+def _lane_counts(block: bytes, n: int) -> Counter:
+    """Lines per instrument:run:flowcell:lane prefix in a block of n lines."""
+    head = block[:block.index(b"\n")]
+    prefix = b":".join(head.split(b":", 4)[:4])
+    if b"\t" not in prefix:
+        # Usual case: the whole block is one lane (one lane per source file,
+        # or a long run of one lane).  Lines contain no newline, so counting
+        # newline+prefix is exact.
+        same = block.count(b"\n" + prefix + b":") + block.startswith(prefix + b":")
+        if same == n:
+            return Counter({prefix: n})
+    counts = Counter(_LANE_PREFIX.findall(block))
+    if sum(counts.values()) != n:
+        _raise_bad_qname(block)
+    return counts
+
+
+def _prefix_key(prefix: bytes) -> tuple[str, str, str, str]:
+    return tuple(prefix.decode("ascii").split(":"))
+
+
+def _view_command(
+    samtools: str, reference: str, input_cram: str, threads: int,
+    header: bool = False,
+) -> list[str]:
+    command = [samtools, "view"]
+    if header:
+        command.append("-h")
+    if threads > 0:
+        command += ["-@", str(threads)]
+    return command + ["--reference", reference, input_cram]
+
+
+# The same rule as _ILLUMINA_QNAME for grep -E in the C locale.
+_GREP_QNAME = (
+    r"[A-Za-z0-9_.-]+:[0-9]+:[A-Za-z0-9_.-]+:[0-9]+:"
+    r"[0-9]+:-?[0-9]+:-?[0-9]+(:[A-Za-z0-9+._-]+)?"
+)
 
 
 def discover_readgroups(
-    input_cram: str, reference: str, samtools: str = "samtools"
+    input_cram: str, reference: str, samtools: str = "samtools",
+    threads: int = 0,
 ) -> dict[tuple[str, str, str, str], int]:
-    """Inspect every record; a first-read sample cannot prove lane purity."""
-    counts: Counter[tuple[str, str, str, str]] = Counter()
-    for line in _samtools_lines(
-        [samtools, "view", "--reference", reference, input_cram]
-    ):
-        qname = line.split("\t", 1)[0]
-        counts[qname_group(qname)] += 1
+    """Inspect every record; a first-read sample cannot prove lane purity.
+
+    cut passes only QNAMEs to Python, which counts them per lane; a parallel
+    grep checks every QNAME against the strict Illumina rule.
+    """
+    counts: Counter = Counter()
+    with tempfile.TemporaryFile() as bad, tempfile.TemporaryFile() as grep_errors:
+        checker = subprocess.Popen(
+            ["grep", "-a", "-m", "1", "-v", "-x", "-E", _GREP_QNAME],
+            stdin=subprocess.PIPE, stdout=bad, stderr=grep_errors,
+            env=dict(os.environ, LC_ALL="C"),
+        )
+        assert checker.stdin is not None
+        try:
+            for qnames in _stream_chunks([
+                _view_command(samtools, reference, input_cram, threads),
+                ["cut", "-f1"],
+            ]):
+                try:
+                    checker.stdin.write(qnames)
+                except BrokenPipeError:
+                    break  # grep stopped at an invalid QNAME (-m 1)
+                counts.update(_lane_counts(qnames, qnames.count(b"\n")))
+        except BaseException:
+            checker.kill()
+            raise
+        finally:
+            try:
+                checker.stdin.close()
+            except BrokenPipeError:
+                pass
+            status = checker.wait()
+        if status == 0:  # grep printed a QNAME that breaks the rule
+            bad.seek(0)
+            qname = bad.readline().rstrip(b"\n").decode("utf-8", "replace")
+            qname_group(qname)
+            raise ValueError(f"Cannot recover flowcell/lane from Illumina QNAME {qname!r}")
+        if status != 1:
+            grep_errors.seek(0)
+            raise RuntimeError(
+                f"grep exited {status}: "
+                f"{grep_errors.read().decode('utf-8', 'replace').strip()}"
+            )
     if not counts:
         raise ValueError(f"RG-less CRAM contains no reads: {input_cram}")
-    return dict(sorted(counts.items()))
+    return dict(sorted((_prefix_key(k), v) for k, v in counts.items()))
 
 
 def _rg_line(group: dict) -> str:
@@ -109,6 +275,12 @@ def split_rescued_cram(
         if key in expected or group["info"]["ID"] in expected.values():
             raise ValueError("Duplicate rescued read group")
         expected[key] = group["info"]["ID"]
+    # The tag appended to each record, keyed by instrument:run:flowcell:lane.
+    tags = {
+        ":".join(key).encode("ascii"): f"\tRG:Z:{rgid}".encode()
+        for key, rgid in expected.items()
+    }
+    rg_header = "".join(_rg_line(group) for group in groups).encode()
 
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
@@ -120,47 +292,72 @@ def split_rescued_cram(
             samtools, "split", "-@", str(threads), "--output-fmt", output_fmt,
             "--reference", reference, "-", "-f", filename_format,
         ]
-        observed: Counter[tuple[str, str, str, str]] = Counter()
-        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as errors:
+        observed: Counter = Counter()
+        with tempfile.TemporaryFile(mode="w+b") as errors:
             splitter = subprocess.Popen(
                 split_command, stdin=subprocess.PIPE, stderr=errors,
-                text=True, encoding="utf-8",
             )
             assert splitter.stdin is not None
+            write = splitter.stdin.write
             header_written = False
             try:
-                for line in _samtools_lines(
-                    [samtools, "view", "-h", "--reference", reference, input_cram]
-                ):
-                    if line.startswith("@") and not header_written:
-                        if line.startswith("@RG\t"):
-                            raise ValueError("Source CRAM gained @RG entries after discovery")
-                        splitter.stdin.write(line)
-                        continue
+                for chunk in _stream_chunks([_view_command(
+                    samtools, reference, input_cram, threads, header=True,
+                )]):
                     if not header_written:
-                        for group in groups:
-                            splitter.stdin.write(_rg_line(group))
+                        position = 0
+                        while chunk.startswith(b"@", position):
+                            if chunk.startswith(b"@RG\t", position):
+                                raise ValueError("Source CRAM gained @RG entries after discovery")
+                            position = chunk.index(b"\n", position) + 1
+                        write(chunk[:position])
+                        if position == len(chunk):
+                            continue
+                        write(rg_header)
                         header_written = True
-                    if line.startswith("@"):
+                        chunk = chunk[position:]
+                    # A QNAME cannot start with '@', so this only finds headers.
+                    if chunk.startswith(b"@") or b"\n@" in chunk:
                         raise ValueError("Header line found after alignment records")
-                    qname, separator, _ = line.partition("\t")
-                    if not separator:
-                        raise ValueError("Malformed SAM alignment during RG rescue")
-                    key = qname_group(qname)
-                    if key not in expected:
-                        raise ValueError(f"Undiscovered flowcell/lane in {qname!r}")
-                    if "\tRG:" in line:
-                        raise ValueError(f"Source read already has an RG tag: {qname!r}")
-                    observed[key] += 1
-                    splitter.stdin.write(line.rstrip("\n") + f"\tRG:Z:{expected[key]}\n")
+                    if b"\tRG:" in chunk:
+                        line_start = chunk.rfind(b"\n", 0, chunk.index(b"\tRG:")) + 1
+                        qname = chunk[line_start:chunk.index(b"\t", line_start)]
+                        raise ValueError(
+                            "Source read already has an RG tag: "
+                            f"{qname.decode('utf-8', 'replace')!r}"
+                        )
+                    n = chunk.count(b"\n")
+                    lanes = _lane_counts(chunk, n)
+                    for prefix in lanes:
+                        if prefix not in tags:
+                            start = (b"\n" + chunk).index(b"\n" + prefix + b":")
+                            qname = chunk[start:chunk.index(b"\t", start)]
+                            raise ValueError(
+                                "Undiscovered flowcell/lane in "
+                                f"{qname.decode('utf-8', 'replace')!r}"
+                            )
+                    observed.update(lanes)
+                    if len(lanes) == 1:
+                        (prefix,) = lanes
+                        write(chunk.replace(b"\n", tags[prefix] + b"\n"))
+                    else:
+                        lines = chunk.split(b"\n")
+                        lines.pop()  # blocks end in a newline
+                        write(b"".join([
+                            line + tags[prefix] + b"\n"
+                            for line, prefix in zip(
+                                lines, _LANE_PREFIX.findall(chunk)
+                            )
+                        ]))
                 if not header_written:
                     raise ValueError("Source CRAM has no alignment records")
                 for group in groups:
-                    key = tuple(group["source_group"])
+                    key = ":".join(group["source_group"]).encode("ascii")
                     if observed[key] != group["source_read_count"]:
                         raise ValueError(
-                            f"Read count changed for {key}: discovered "
-                            f"{group['source_read_count']}, observed {observed[key]}"
+                            f"Read count changed for {tuple(group['source_group'])}: "
+                            f"discovered {group['source_read_count']}, "
+                            f"observed {observed[key]}"
                         )
             except BaseException:
                 splitter.kill()
@@ -174,7 +371,8 @@ def split_rescued_cram(
             if status:
                 errors.seek(0)
                 raise RuntimeError(
-                    f"samtools split exited {status}: {errors.read().strip()}"
+                    f"samtools split exited {status}: "
+                    f"{errors.read().decode('utf-8', 'replace').strip()}"
                 )
         for group in groups:
             name = f"{sample}.{group['info']['ID']}.{extension}"

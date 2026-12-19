@@ -164,3 +164,109 @@ def test_pipeline_checkpoint_and_split_rule(tmp_path):
     )
     assert dry_run.returncode == 0, dry_run.stdout
     assert "rule external_adapter_fused:" in dry_run.stdout
+
+
+def make_custom_ucram(tmp_path, names, extra_tag=""):
+    """uCRAM with one read pair per QNAME, in the given (possibly interleaved) order."""
+    reference = tmp_path / "reference.fa"
+    if not reference.exists():
+        reference.write_text(">chr1\nACGTACGTACGT\n", encoding="utf-8")
+        run_samtools("faidx", reference)
+    rows = ["@HD\tVN:1.6\tSO:unsorted\tGO:query\n"]
+    for name in names:
+        for flag in (77, 141):
+            rows.append(f"{name}\t{flag}\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII{extra_tag}\n")
+    sam = tmp_path / "custom.sam"
+    sam.write_text("".join(rows), encoding="utf-8")
+    cram = tmp_path / "custom.ucram"
+    run_samtools("view", "-O", "cram,version=3.1,no_ref=1", "-T", reference, "-o", cram, sam)
+    return cram, reference
+
+
+def rescue_groups(sample, counts):
+    return [
+        {
+            "info": {"ID": readgroup_rescue.readgroup_id(sample, key), "SM": sample,
+                     "LB": sample, "PL": "ILLUMINA"},
+            "source_group": list(key), "source_read_count": count,
+        }
+        for key, count in counts.items()
+    ]
+
+
+def test_interleaved_lanes_across_small_blocks(tmp_path, monkeypatch):
+    # Tiny blocks force both the one-lane fast path and the mixed-lane path,
+    # and lines that straddle block boundaries.
+    monkeypatch.setattr(readgroup_rescue, "_CHUNK_BYTES", 97)
+    names = []
+    for i in range(60):
+        lane = 1 if (i // 7) % 2 == 0 or i % 5 == 0 else 2
+        names.append(f"LH00206:100:22JHY7LT4:{lane}:1101:{i}:{2 * i}")
+    names.append("A00123:7:HXYZ:3:2201:5:6:ACGT+TTGA")
+    cram, reference = make_custom_ucram(tmp_path, names)
+    counts = readgroup_rescue.discover_readgroups(str(cram), str(reference), samtools=SAMTOOLS)
+    lanes = [name.split(":")[3] for name in names]
+    assert counts == {
+        ("A00123", "7", "HXYZ", "3"): 2,
+        ("LH00206", "100", "22JHY7LT4", "1"): 2 * lanes[:-1].count("1"),
+        ("LH00206", "100", "22JHY7LT4", "2"): 2 * lanes[:-1].count("2"),
+    }
+    groups = rescue_groups("S1", counts)
+    output = tmp_path / "split"
+    readgroup_rescue.split_rescued_cram(
+        str(cram), str(output), "S1", groups, str(reference),
+        "cram,version=3.1,no_ref=1", "cram", samtools=SAMTOOLS,
+    )
+    for group in groups:
+        rgid = group["info"]["ID"]
+        rows = run_samtools("view", "--reference", reference, output / f"S1.{rgid}.cram").splitlines()
+        assert len(rows) == group["source_read_count"]
+        assert all(row.endswith(f"\tRG:Z:{rgid}") for row in rows)
+        assert {row.split("\t")[0].split(":")[3] for row in rows} == {group["source_group"][3]}
+
+
+@pytest.mark.parametrize("bad", [
+    "LH00206:100:22JHY7LT4:5:1101:1825",       # too few fields
+    "LH00206:100:22JHY7LT4:5:1101:1825:x1",    # non-numeric y
+    "SRR123.45",                               # not Illumina at all
+])
+def test_discovery_rejects_any_invalid_qname(tmp_path, monkeypatch, bad):
+    monkeypatch.setattr(readgroup_rescue, "_CHUNK_BYTES", 64)
+    names = [f"LH00206:100:22JHY7LT4:5:1101:{i}:1" for i in range(20)]
+    names.insert(13, bad)
+    cram, reference = make_custom_ucram(tmp_path, names)
+    with pytest.raises(ValueError, match="Cannot recover flowcell/lane"):
+        readgroup_rescue.discover_readgroups(str(cram), str(reference), samtools=SAMTOOLS)
+
+
+def test_split_rejects_undiscovered_lane(tmp_path):
+    names = [f"LH00206:100:22JHY7LT4:5:1101:{i}:1" for i in range(5)]
+    names.append("LH00206:100:22JHY7LT4:6:1101:9:9")
+    cram, reference = make_custom_ucram(tmp_path, names)
+    groups = rescue_groups("S1", {("LH00206", "100", "22JHY7LT4", "5"): 10})
+    output = tmp_path / "split"
+    with pytest.raises(ValueError, match="Undiscovered flowcell/lane in 'LH00206:100:22JHY7LT4:6:1101:9:9'"):
+        readgroup_rescue.split_rescued_cram(
+            str(cram), str(output), "S1", groups, str(reference),
+            "cram,version=3.1,no_ref=1", "cram", samtools=SAMTOOLS,
+        )
+    assert list(output.iterdir()) == []
+
+
+def test_split_rejects_reads_that_already_have_rg(tmp_path):
+    names = [f"LH00206:100:22JHY7LT4:5:1101:{i}:1" for i in range(3)]
+    cram, reference = make_custom_ucram(tmp_path, names, extra_tag="\tRG:Z:old")
+    groups = rescue_groups("S1", {("LH00206", "100", "22JHY7LT4", "5"): 6})
+    with pytest.raises(ValueError, match="already has an RG tag"):
+        readgroup_rescue.split_rescued_cram(
+            str(cram), str(tmp_path / "split"), "S1", groups, str(reference),
+            "cram,version=3.1,no_ref=1", "cram", samtools=SAMTOOLS,
+        )
+
+
+def test_samtools_failure_is_reported(tmp_path):
+    missing = tmp_path / "missing.ucram"
+    reference = tmp_path / "reference.fa"
+    reference.write_text(">chr1\nACGT\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="samtools exited"):
+        readgroup_rescue.discover_readgroups(str(missing), str(reference), samtools=SAMTOOLS)
